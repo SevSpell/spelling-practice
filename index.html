@@ -172,6 +172,10 @@
   .parent-row input, .parent-row select{ flex:1; min-width:8rem; margin:0; }
   .parent-row input[type=number]{ padding:0.55rem 0.7rem; font-size:1rem; border:2px solid var(--ink); border-radius:10px; background:#fff; color:#000; }
   .parent-row button{ flex:none; }
+  .pa-days{ display:grid; grid-template-columns:repeat(auto-fill,minmax(5.6rem,1fr)); gap:0.4rem; margin-top:0.4rem; }
+  .pa-day{ display:flex; flex-direction:column; gap:0.15rem; font-size:0.8rem; font-weight:700; }
+  .pa-day select{ margin:0; padding:0.3rem; font-size:0.85rem; }
+  .admin-profile{ border-top:2px dashed #D8D2EE; margin-top:0.7rem; padding-top:0.5rem; }
   .pa-chips{ display:flex; flex-wrap:wrap; gap:0.35rem; margin-top:0.35rem; }
   .pa-chip{ display:inline-flex; align-items:center; gap:0.3rem; border:1.5px solid var(--ink); border-radius:999px; padding:0.15rem 0.3rem 0.15rem 0.6rem; background:#fff; font-size:0.88rem; }
   .pa-chip small{ color:#6b6585; }
@@ -260,8 +264,8 @@
 <div id="update-banner" role="status"><span>A new version of SevSpell is ready</span><button type="button" id="btn-update-now">Update now</button></div>
 
 <script type="module">
-import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-import { getFirestore, doc, getDoc, setDoc, deleteDoc } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import { initializeApp, deleteApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import { getFirestore, doc, getDoc, setDoc, deleteDoc, collection, getDocs } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail, onAuthStateChanged, signOut, updateProfile, EmailAuthProvider, reauthenticateWithCredential } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 
 const app = document.getElementById('app');
@@ -271,7 +275,7 @@ const app = document.getElementById('app');
 // GitHub (bypassing every cache), reads the APP_VERSION inside it, and if it differs from the
 // one running, offers (or, on the sign-in/profile screens, just does) a reload. This matters most
 // for the iOS home-screen version, which otherwise keeps running an old cached copy.
-const APP_VERSION = '2026-12-02.1';
+const APP_VERSION = '2026-12-02.2';
 let latestSeenVersion = null, lastUpdateCheckAt = 0;
 function freshUrl(){ return location.origin + location.pathname + '?v=' + Date.now(); }
 async function fetchLatestVersion(){
@@ -751,6 +755,7 @@ async function handleAuthChange(){
     settings.geminiKey = await loadFamilyGeminiKey();
     settings.inviteCode = await loadFamilyInviteCode();
     state.profiles = await loadProfiles();
+    registerFamily(state.profiles);
     state.currentProfileId = null; gameOwnerId = null;
     game = emptyGameState();
     if(state.view==='login') state.view = 'profiles';
@@ -766,6 +771,7 @@ async function handleAuthChange(){
 let gameOwnerId = null;
 async function selectProfile(profileId){
   gameOwnerId = null;
+  state.parentUnlocked = false;
   state.currentProfileId = profileId;
   // Scores belong to whoever played: forget any other profile's unfinished games and cached leaderboard.
   state.c4 = state.snake = state.maze = state.brick = state.racer = state.shooter = null;
@@ -821,8 +827,17 @@ async function loadProfiles(){
   try{ const d = await fsGet('data','profiles'); return (d && d.profiles) ? d.profiles : []; }
   catch(e){ return []; }
 }
+// Each family keeps a small entry in admin_registry/{uid} (its sign-in email, username and profile
+// names) so the master admin can find every family. Only the admin can read it (Firestore rules).
+async function registerFamily(list){
+  try{
+    if(!db || !authUser) return;
+    await setDoc(doc(db,'admin_registry', authUser.uid), { email: authUser.email || '', username: authUser.displayName || '',
+      profiles: (list || state.profiles || []).map(p=>({ id:p.id, name:p.name })), lastSeen: Date.now() });
+  }catch(e){} // ignored until the admin rules are published
+}
 async function saveProfilesList(list){
-  try{ await fsSet('data','profiles', { profiles: list }); return true; }
+  try{ await fsSet('data','profiles', { profiles: list }); registerFamily(list); return true; }
   catch(e){ state.error = `Couldn't save profiles (${e.message}).`; return false; }
 }
 
@@ -1099,6 +1114,7 @@ function render(){
   else if(state.view==='add-profile') renderAddProfile();
   else if(state.view==='my-profile') renderMyProfile();
   else if(state.view==='parent') renderParent();
+  else if(state.view==='admin') renderAdmin();
   else if(state.view==='home') renderHome();
   else if(state.view==='upload') renderUpload();
   else if(state.view==='review') renderReview();
@@ -1289,10 +1305,6 @@ function renderProfiles(){
           <div class="item-name">${escapeHtml(p.name)}</div>
         </div>`;
       }).join('')}
-      <div class="shop-item" id="add-profile-tile" style="cursor:pointer;">
-        <div class="item-emoji" style="font-size:2.2rem;">\u2795</div>
-        <div class="item-name">Add profile</div>
-      </div>
     </div>
     <div class="btn-row" style="margin-top:1.2rem;">
       <button class="btn-ghost" id="btn-parent-area">🔒 Parent</button>
@@ -1303,14 +1315,14 @@ function renderProfiles(){
   document.querySelectorAll('[data-profile]').forEach(el=>{
     el.onclick = ()=>selectProfile(el.dataset.profile);
   });
-  document.getElementById('add-profile-tile').onclick = ()=>{ state.addProfileMode='new'; state.error=''; state.view='add-profile'; render(); };
   document.getElementById('btn-signout-profiles').onclick = async ()=>{ await signOut(auth); };
 }
 
 // ---------- Parent area ----------
-// A password-protected admin page, opened from the small "🔒 Parent" link on the "Who's practising?"
-// screen. It shows every profile in the family, and is the only place names can be changed, coins set,
-// Sevlings added or removed, and arcade time added. The parent password is stored only as a salted
+// A password-protected page for grown-ups, opened from the small "🔒 Parent" link on the "Who's
+// practising?" screen. It's the only place to add a child's profile, change names, and set daily
+// arcade limits. Coins, Sevlings and extra arcade time are NOT here: those are master-admin only
+// (see the Admin page, reached from Settings). The parent password is stored only as a salted
 // SHA-256 hash at spelling_users/{uid}/data/parent (covered by the existing Firestore rule). Creating
 // or resetting it needs the family sign-in password (checked with Firebase), so a child can't set it first.
 // Note: this keeps children out of grown-up settings; it isn't bank-grade security, since the whole
@@ -1328,25 +1340,12 @@ async function checkFamilyPassword(pw){
   try{ await reauthenticateWithCredential(auth.currentUser, EmailAuthProvider.credential(auth.currentUser.email, pw)); return true; }
   catch(e){ return false; }
 }
-// read-modify-write another profile's game doc directly (the parent area never has a profile selected)
-async function parentLoadGame(pid){
-  const snap = await getDoc(doc(db,'spelling_users', authUser.uid, 'profiles', pid, 'data','game'));
-  const g = Object.assign(emptyGameState(), snap.exists() ? snap.data() : {});
-  migrateSevlingIds(g);
-  return g;
-}
-async function parentEditGame(pid, fn){
-  const g = await parentLoadGame(pid);
-  fn(g);
-  await setDoc(doc(db,'spelling_users', authUser.uid, 'profiles', pid, 'data','game'), g);
-  state.parentGames[pid] = g;
-}
 function renderParent(){
   // never keep a child's profile open behind the parent area
   if(state.currentProfileId){ state.currentProfileId = null; gameOwnerId = null; game = emptyGameState(); }
   const back = `<button class="btn-ghost" id="btn-parent-back">← Back to profiles</button>`;
   const msg = `${state.error ? `<div class="error-box">${state.error}</div>` : ''}${state.parentMsg ? `<div class="ok-box">${escapeHtml(state.parentMsg)}</div>` : ''}`;
-  const wireBack = ()=>{ document.getElementById('btn-parent-back').onclick = ()=>{ state.parentUnlocked = false; state.parentGames = null; state.parentMsg = ''; state.error = ''; state.view = 'profiles'; render(); }; };
+  const wireBack = ()=>{ document.getElementById('btn-parent-back').onclick = ()=>{ state.parentUnlocked = false; state.parentMsg = ''; state.error = ''; state.view = 'profiles'; render(); }; };
   if(!state.parentUnlocked){
     if(state.parentLock === undefined){ app.innerHTML = back + `<div class="card"><p class="muted" style="margin:0;">Loading…</p></div>`; wireBack();
       loadParentLock().then(l=>{ state.parentLock = l || null; if(state.view==='parent') render(); }); return; }
@@ -1355,7 +1354,7 @@ function renderParent(){
       <h2 class="section-title">🔒 Parent area</h2>${msg}
       <div class="card">
         ${creating ? `
-          <p class="muted" style="margin-top:0;">${state.parentLock ? 'Reset the parent password.' : 'Set up a parent password. You\u2019ll need it to change names, coins, Sevlings and arcade time.'} To prove you're a grown-up, first enter the <strong>family sign-in password</strong> (the one used to sign in to SevSpell).</p>
+          <p class="muted" style="margin-top:0;">${state.parentLock ? 'Reset the parent password.' : 'Set up a parent password. You\u2019ll need it to add a child, change names and set daily arcade limits.'} To prove you're a grown-up, first enter the <strong>family sign-in password</strong> (the one used to sign in to SevSpell).</p>
           <input type="password" id="pa-family" placeholder="Family sign-in password" autocomplete="current-password">
           <input type="password" id="pa-new" placeholder="New parent password (at least 4 characters)" autocomplete="new-password">
           <input type="password" id="pa-new2" placeholder="Type it again" autocomplete="new-password">
@@ -1375,7 +1374,7 @@ function renderParent(){
         const pw = document.getElementById('pa-pw').value;
         const ok = state.parentLock && (await sha256Hex(state.parentLock.salt + ':' + pw)) === state.parentLock.hash;
         if(!ok){ state.error = 'That password isn’t right.'; render(); return; }
-        state.error = ''; state.parentUnlocked = true; state.parentGames = null; render();
+        state.error = ''; state.parentUnlocked = true; render();
       };
       unlock.onclick = go;
       document.getElementById('pa-pw').onkeydown = e=>{ if(e.key==='Enter') go(); };
@@ -1390,48 +1389,38 @@ function renderParent(){
       if(!(await checkFamilyPassword(fam))){ state.error = 'That family sign-in password isn’t right.'; render(); return; }
       try{ await setParentPassword(a); }catch(e){ state.error = `Couldn't save the parent password (${e.message}).`; render(); return; }
       state.parentLock = await loadParentLock(); state.parentResetting = false;
-      state.error = ''; state.parentMsg = 'Parent password saved.'; state.parentUnlocked = true; state.parentGames = null; render();
+      state.error = ''; state.parentMsg = 'Parent password saved.'; state.parentUnlocked = true; render();
     };
     const cancel = document.getElementById('pa-cancel-reset');
     if(cancel) cancel.onclick = ()=>{ state.parentResetting = false; state.error = ''; render(); };
     return;
   }
-  // unlocked: load every profile's game data
-  if(!state.parentGames){
-    app.innerHTML = back + `<div class="card"><p class="muted" style="margin:0;">Loading profiles…</p></div>`; wireBack();
-    (async ()=>{
-      state.profiles = await loadProfiles();
-      const out = {};
-      for(const pr of state.profiles){ try{ out[pr.id] = await parentLoadGame(pr.id); }catch(e){ out[pr.id] = null; } }
-      state.parentGames = out; if(state.view==='parent') render();
-    })();
-    return;
-  }
-  const groupName = { farm:'Farm', jungle:'Jungle', sea:'Under the Sea', pets:'Pets' };
+  // unlocked
+  const limitSelect = (pr, day) => {
+    const cur = Array.isArray(pr.arcadeLimits) ? pr.arcadeLimits[day] : null;
+    return `<select id="pa-lim-${pr.id}-${day}">${ARCADE_LIMIT_CHOICES.map(v=>`<option value="${v===null?'':v}" ${((cur===undefined?null:cur)===v)?'selected':''}>${v===null?'No limit':v===0?'No arcade':v+' min'}</option>`).join('')}</select>`;
+  };
+  const dayOrder = [1,2,3,4,5,6,0];
   app.innerHTML = `${back}
     <h2 class="section-title">🔒 Parent area</h2>${msg}
-    <p class="muted">Everything here changes the child's profile straight away. Children can't open this page.</p>
-    ${state.profiles.map(pr=>{
-      const g = state.parentGames[pr.id];
-      if(!g) return `<div class="card"><strong>${escapeHtml(pr.name)}</strong><p class="muted">Couldn't load this profile.</p></div>`;
-      const won = SEVLINGS.filter(x=>g.unlockedSevlings.includes(x.id));
-      const locked = SEVLINGS.filter(x=>!g.unlockedSevlings.includes(x.id));
-      return `<div class="card parent-card">
+    ${state.profiles.map(pr=>`<div class="card parent-card">
         <div style="display:flex;align-items:center;gap:0.6rem;">${profileAvatarHtml(pr, 2.6)}<h3 style="margin:0;">${escapeHtml(pr.name)}</h3></div>
         <div class="parent-row"><label>Name</label><input type="text" maxlength="20" id="pa-name-${pr.id}" value="${escapeHtml(pr.name)}"><button class="btn-secondary" data-pa-name="${pr.id}">Save</button></div>
-        <div class="parent-row"><label>Coins</label><input type="number" min="0" step="1" id="pa-coins-${pr.id}" value="${g.balance||0}"><button class="btn-secondary" data-pa-coins="${pr.id}">Set</button></div>
-        <div class="parent-row"><label>Arcade time</label><span><strong>${formatMs(g.arcadeMs||0)}</strong> left</span><button class="btn-secondary" data-pa-time="${pr.id}">+30 min</button></div>
-        <div style="margin-top:0.6rem;"><strong>Sevlings (${won.length} of ${SEVLINGS.length})</strong></div>
-        <div class="pa-chips">${won.length ? won.map(x=>`<span class="pa-chip">${escapeHtml(x.name)} <small>${groupName[x.collection]||x.collection}</small><button title="Remove" data-pa-remove="${pr.id}|${x.id}">✕</button></span>`).join('') : '<span class="muted">None yet</span>'}</div>
-        ${locked.length ? `<div class="parent-row"><select id="pa-add-${pr.id}">${['farm','jungle','sea','pets'].map(c=>`<optgroup label="${groupName[c]}">${locked.filter(x=>x.collection===c).map(x=>`<option value="${x.id}">${escapeHtml(x.name)}</option>`).join('')}</optgroup>`).join('')}</select><button class="btn-primary" data-pa-add="${pr.id}">Add Sevling</button></div>` : ''}
-      </div>`;
-    }).join('')}
+        <div style="margin-top:0.7rem;"><strong>Daily arcade limit</strong> <span class="muted" style="font-size:0.85rem;">(earned arcade time still needed)</span></div>
+        <div class="pa-days">${dayOrder.map(d=>`<div class="pa-day"><span>${DAY_NAMES[d].slice(0,3)}</span>${limitSelect(pr, d)}</div>`).join('')}</div>
+        <div class="parent-row"><select id="pa-all-${pr.id}"><option value="keep">Set every day to…</option>${ARCADE_LIMIT_CHOICES.map(v=>`<option value="${v===null?'':v}">${v===null?'No limit':v===0?'No arcade':v+' min'}</option>`).join('')}</select><button class="btn-primary" data-pa-limits="${pr.id}">Save limits</button></div>
+      </div>`).join('')}
+    <div class="card"><button class="btn-primary" id="pa-add-child">➕ Add a child's profile</button></div>
     <div class="card"><h3 style="margin-top:0;">Parent password</h3><button class="btn-secondary" id="pa-change-pw">Change parent password</button></div>
   `;
   wireBack();
   const nameOf = pid => (state.profiles.find(x=>x.id===pid)||{}).name || 'that profile';
   const done = (m)=>{ state.error = ''; state.parentMsg = m; render(); };
-  const fail = (e)=>{ state.error = `Couldn't save (${e.message}).`; render(); };
+  document.querySelectorAll('[id^="pa-all-"]').forEach(sel=>sel.onchange = ()=>{
+    if(sel.value==='keep') return;
+    const pid = sel.id.slice(7);
+    dayOrder.forEach(d=>{ const el = document.getElementById(`pa-lim-${pid}-${d}`); if(el) el.value = sel.value; });
+  });
   document.querySelectorAll('[data-pa-name]').forEach(b=>b.onclick = async ()=>{
     const pid = b.dataset.paName, name = document.getElementById('pa-name-'+pid).value.trim().slice(0,20);
     if(!name){ state.error = 'A name can’t be empty.'; render(); return; }
@@ -1440,26 +1429,156 @@ function renderParent(){
     const list = state.profiles.map(x=>x.id===pid ? Object.assign({}, x, { name }) : x);
     if(await saveProfilesList(list)){ state.profiles = list; done(`${old} is now called ${name}.`); } else render();
   });
-  document.querySelectorAll('[data-pa-coins]').forEach(b=>b.onclick = async ()=>{
-    const pid = b.dataset.paCoins, v = Math.max(0, Math.round(Number(document.getElementById('pa-coins-'+pid).value)||0));
-    try{ await parentEditGame(pid, g=>{ g.balance = v; }); done(`${nameOf(pid)} now has £${v}.`); }catch(e){ fail(e); }
+  document.querySelectorAll('[data-pa-limits]').forEach(b=>b.onclick = async ()=>{
+    const pid = b.dataset.paLimits;
+    const lim = [0,1,2,3,4,5,6].map(d=>{ const v = document.getElementById(`pa-lim-${pid}-${d}`).value; return v==='' ? null : Number(v); });
+    const list = state.profiles.map(x=>x.id===pid ? Object.assign({}, x, { arcadeLimits: lim.every(v=>v===null) ? null : lim }) : x);
+    if(await saveProfilesList(list)){ state.profiles = list; done(`Arcade limits saved for ${nameOf(pid)}.`); } else render();
   });
-  document.querySelectorAll('[data-pa-time]').forEach(b=>b.onclick = async ()=>{
-    const pid = b.dataset.paTime;
-    try{ await parentEditGame(pid, g=>{ g.arcadeMs = (g.arcadeMs||0) + 30*60*1000; }); done(`Added 30 minutes of arcade time for ${nameOf(pid)}.`); }catch(e){ fail(e); }
-  });
-  document.querySelectorAll('[data-pa-add]').forEach(b=>b.onclick = async ()=>{
-    const pid = b.dataset.paAdd, sid = document.getElementById('pa-add-'+pid).value, sv = SEVLINGS.find(x=>x.id===sid);
-    if(!sv) return;
-    try{ await parentEditGame(pid, g=>{ if(!g.unlockedSevlings.includes(sid)) g.unlockedSevlings.push(sid); if(!g.sevlingCare[sid]) g.sevlingCare[sid] = { happiness:50, accessories:[] }; });
-      done(`${sv.name} has been added to ${nameOf(pid)}'s Sevlings.`); }catch(e){ fail(e); }
-  });
-  document.querySelectorAll('[data-pa-remove]').forEach(b=>b.onclick = async ()=>{
-    const [pid, sid] = b.dataset.paRemove.split('|'), sv = SEVLINGS.find(x=>x.id===sid);
-    if(!confirm(`Remove ${sv ? sv.name : 'this Sevling'} from ${nameOf(pid)}? Its happiness and accessories will be lost.`)) return;
-    try{ await parentEditGame(pid, g=>{ g.unlockedSevlings = g.unlockedSevlings.filter(x=>x!==sid); delete g.sevlingCare[sid]; }); done(`${sv ? sv.name : 'That Sevling'} has been removed from ${nameOf(pid)}.`); }catch(e){ fail(e); }
-  });
+  document.getElementById('pa-add-child').onclick = ()=>{ state.addProfileMode = 'new'; state.error = ''; state.parentMsg = ''; state.view = 'add-profile'; render(); };
   document.getElementById('pa-change-pw').onclick = ()=>{ state.parentUnlocked = false; state.parentResetting = true; state.parentMsg = ''; render(); };
+}
+
+// ---------- Master admin ----------
+// Harry's own oversight page, linked from Settings. It signs in a SEPARATE Firebase account (the master
+// admin) in a second, private Firebase app instance, so the family's own sign-in on this device is left
+// alone. What that account may read and write is decided by the Firestore rules (an isAdmin() check on its
+// UID), not by this page, so knowing the page exists gives nobody any access. Families are listed from
+// admin_registry, which each family's app keeps up to date when it signs in or changes its profiles.
+// From here the admin can set coins, add or remove Sevlings, add arcade time and rename profiles, for
+// any profile in any family. Signing out (or leaving the page) closes the admin session.
+const ADMIN_GROUP_NAMES = { farm:'Farm', jungle:'Jungle', sea:'Under the Sea', pets:'Pets' };
+async function adminClose(){
+  const a = state.admin; state.admin = null;
+  if(a && a.app){ try{ await signOut(a.auth); }catch(e){} try{ await deleteApp(a.app); }catch(e){} }
+}
+async function adminLoadFamilies(){
+  const a = state.admin;
+  const snap = await getDocs(collection(a.db, 'admin_registry'));
+  a.families = snap.docs.map(d=>Object.assign({ uid:d.id }, d.data())).sort((x,y)=>(x.username||x.email||'').localeCompare(y.username||y.email||''));
+}
+async function adminLoadFamily(uid){
+  const a = state.admin;
+  const pSnap = await getDoc(doc(a.db,'spelling_users', uid, 'data','profiles'));
+  const profiles = pSnap.exists() && pSnap.data().profiles ? pSnap.data().profiles : [];
+  const games = {};
+  for(const pr of profiles){
+    const g = await getDoc(doc(a.db,'spelling_users', uid, 'profiles', pr.id, 'data','game'));
+    games[pr.id] = migrateSevlingIds(Object.assign(emptyGameState(), g.exists() ? g.data() : {}));
+  }
+  a.detail[uid] = { profiles, games };
+}
+async function adminEditGame(uid, pid, fn){
+  const a = state.admin, ref = doc(a.db,'spelling_users', uid, 'profiles', pid, 'data','game');
+  const snap = await getDoc(ref); // always start from the latest saved copy
+  const g = migrateSevlingIds(Object.assign(emptyGameState(), snap.exists() ? snap.data() : {}));
+  fn(g);
+  await setDoc(ref, g);
+  a.detail[uid].games[pid] = g;
+}
+function renderAdmin(){
+  // close any open child profile first, so its next save can't overwrite the admin's changes
+  if(state.currentProfileId){ state.currentProfileId = null; gameOwnerId = null; game = emptyGameState(); refreshBadge(); }
+  const a = state.admin;
+  const msg = `${state.error ? `<div class="error-box">${state.error}</div>` : ''}${state.adminMsg ? `<div class="ok-box">${escapeHtml(state.adminMsg)}</div>` : ''}`;
+  const head = `<button class="btn-ghost" id="btn-admin-back">← Back to Settings</button><h2 class="section-title">🛡️ Admin</h2>`;
+  const wireBack = ()=>{ document.getElementById('btn-admin-back').onclick = async ()=>{ await adminClose(); state.error = ''; state.adminMsg = ''; state.view = 'settings'; render(); }; };
+  if(!a || !a.signedIn){
+    app.innerHTML = `${head}${msg}
+      <div class="card">
+        <p class="muted" style="margin-top:0;">Sign in with the master admin account. This is separate from the family sign-in, which stays signed in on this device.</p>
+        <input type="email" id="ad-email" placeholder="Admin email" autocomplete="username">
+        <input type="password" id="ad-pw" placeholder="Admin password" autocomplete="current-password">
+        <button class="btn-primary" id="ad-signin">Sign in</button>
+      </div>`;
+    wireBack();
+    const go = async ()=>{
+      const email = document.getElementById('ad-email').value.trim(), pw = document.getElementById('ad-pw').value;
+      if(!email || !pw){ state.error = 'Enter the admin email and password.'; render(); return; }
+      document.getElementById('ad-signin').disabled = true;
+      await adminClose();
+      const adApp = initializeApp(settings.firebaseConfig || DEFAULT_FIREBASE_CONFIG, 'sevspell-admin-' + Date.now());
+      state.admin = { app: adApp, auth: getAuth(adApp), db: getFirestore(adApp), signedIn:false, families:[], detail:{}, open:{} };
+      try{ await signInWithEmailAndPassword(state.admin.auth, email, pw); }
+      catch(e){ await adminClose(); state.error = 'That admin email or password isn’t right.'; render(); return; }
+      try{ await adminLoadFamilies(); }
+      catch(e){ await adminClose(); state.error = 'Signed in, but this account isn’t set up as the admin in the Firestore rules (or the rules haven’t been published yet).'; render(); return; }
+      state.admin.signedIn = true; state.error = ''; state.adminMsg = ''; render();
+    };
+    document.getElementById('ad-signin').onclick = go;
+    document.getElementById('ad-pw').onkeydown = e=>{ if(e.key==='Enter') go(); };
+    return;
+  }
+  const famCard = f => {
+    const open = a.open[f.uid], det = a.detail[f.uid];
+    const title = escapeHtml(f.username || f.email || f.uid);
+    const sub = `${escapeHtml(f.email||'')}${f.lastSeen ? ` · last seen ${shortDate(f.lastSeen)}` : ''}`;
+    let body = '';
+    if(open && !det) body = `<p class="muted">Loading…</p>`;
+    if(open && det) body = det.profiles.length ? det.profiles.map(pr=>{
+      const g = det.games[pr.id], key = `${f.uid}|${pr.id}`;
+      const won = SEVLINGS.filter(x=>g.unlockedSevlings.includes(x.id)), locked = SEVLINGS.filter(x=>!g.unlockedSevlings.includes(x.id));
+      return `<div class="admin-profile">
+        <h4 style="margin:0.2rem 0;">${escapeHtml(pr.name)}</h4>
+        <div class="parent-row"><label>Name</label><input type="text" maxlength="20" id="ad-name-${pr.id}" value="${escapeHtml(pr.name)}"><button class="btn-secondary" data-ad-name="${key}">Save</button></div>
+        <div class="parent-row"><label>Coins</label><input type="number" min="0" step="1" id="ad-coins-${pr.id}" value="${g.balance||0}"><button class="btn-secondary" data-ad-coins="${key}">Set</button></div>
+        <div class="parent-row"><label>Arcade time</label><span><strong>${formatMs(g.arcadeMs||0)}</strong> earned</span><button class="btn-secondary" data-ad-time="${key}">+30 min</button></div>
+        <div style="margin-top:0.5rem;"><strong>Sevlings (${won.length} of ${SEVLINGS.length})</strong></div>
+        <div class="pa-chips">${won.length ? won.map(x=>`<span class="pa-chip">${escapeHtml(x.name)} <small>${ADMIN_GROUP_NAMES[x.collection]||x.collection}</small><button title="Remove" data-ad-remove="${key}|${x.id}">✕</button></span>`).join('') : '<span class="muted">None yet</span>'}</div>
+        ${locked.length ? `<div class="parent-row"><select id="ad-add-${pr.id}">${['farm','jungle','sea','pets'].map(c=>`<optgroup label="${ADMIN_GROUP_NAMES[c]}">${locked.filter(x=>x.collection===c).map(x=>`<option value="${x.id}">${escapeHtml(x.name)}</option>`).join('')}</optgroup>`).join('')}</select><button class="btn-primary" data-ad-add="${key}">Add Sevling</button></div>` : ''}
+      </div>`;
+    }).join('') : `<p class="muted">No profiles yet.</p>`;
+    return `<div class="card parent-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;"><div><h3 style="margin:0;">${title}</h3><div class="muted" style="font-size:0.8rem;">${sub}</div>
+        <div class="muted" style="font-size:0.85rem;">${(f.profiles||[]).map(x=>escapeHtml(x.name)).join(', ') || 'No profiles'}</div></div>
+        <button class="btn-secondary" data-ad-open="${f.uid}">${open ? 'Close' : 'Open'}</button></div>
+      ${body}</div>`;
+  };
+  app.innerHTML = `${head}${msg}
+    <p class="muted">Signed in as the master admin. Families appear here once they've opened the latest version of the app. Changes save straight away.</p>
+    <div class="btn-row" style="margin-bottom:0.6rem;"><button class="btn-ghost" id="ad-refresh">↻ Refresh</button><button class="btn-ghost" id="ad-signout">Sign out of admin</button></div>
+    ${a.families.length ? a.families.map(famCard).join('') : `<div class="card"><p class="muted" style="margin:0;">No families registered yet.</p></div>`}`;
+  wireBack();
+  const nameOf = (uid,pid) => ((a.detail[uid]||{profiles:[]}).profiles.find(x=>x.id===pid)||{}).name || 'that profile';
+  const done = m=>{ state.error = ''; state.adminMsg = m; render(); };
+  const fail = e=>{ state.error = `Couldn't save (${e.message}).`; render(); };
+  document.getElementById('ad-refresh').onclick = async ()=>{ try{ await adminLoadFamilies(); a.detail = {}; for(const uid of Object.keys(a.open)) if(a.open[uid]) await adminLoadFamily(uid); done('Refreshed.'); }catch(e){ fail(e); } };
+  document.getElementById('ad-signout').onclick = async ()=>{ await adminClose(); state.adminMsg = 'Signed out of admin.'; render(); };
+  document.querySelectorAll('[data-ad-open]').forEach(b=>b.onclick = async ()=>{
+    const uid = b.dataset.adOpen; a.open[uid] = !a.open[uid]; render();
+    if(a.open[uid] && !a.detail[uid]){ try{ await adminLoadFamily(uid); }catch(e){ state.error = `Couldn't load that family (${e.message}).`; a.open[uid] = false; } render(); }
+  });
+  document.querySelectorAll('[data-ad-name]').forEach(b=>b.onclick = async ()=>{
+    const [uid, pid] = b.dataset.adName.split('|'), name = document.getElementById('ad-name-'+pid).value.trim().slice(0,20);
+    if(!name){ state.error = 'A name can’t be empty.'; render(); return; }
+    try{
+      const ref = doc(a.db,'spelling_users', uid, 'data','profiles'); const snap = await getDoc(ref);
+      const list = ((snap.exists() && snap.data().profiles) || []).map(x=>x.id===pid ? Object.assign({}, x, { name }) : x);
+      await setDoc(ref, { profiles: list });
+      a.detail[uid].profiles = list;
+      const f = a.families.find(x=>x.uid===uid); if(f) f.profiles = list.map(x=>({ id:x.id, name:x.name }));
+      done(`Renamed to ${name}.`);
+    }catch(e){ fail(e); }
+  });
+  document.querySelectorAll('[data-ad-coins]').forEach(b=>b.onclick = async ()=>{
+    const [uid, pid] = b.dataset.adCoins.split('|'), v = Math.max(0, Math.round(Number(document.getElementById('ad-coins-'+pid).value)||0));
+    try{ await adminEditGame(uid, pid, g=>{ g.balance = v; }); done(`${nameOf(uid,pid)} now has £${v}.`); }catch(e){ fail(e); }
+  });
+  document.querySelectorAll('[data-ad-time]').forEach(b=>b.onclick = async ()=>{
+    const [uid, pid] = b.dataset.adTime.split('|');
+    try{ await adminEditGame(uid, pid, g=>{ g.arcadeMs = (g.arcadeMs||0) + 30*60*1000; }); done(`Added 30 minutes of arcade time for ${nameOf(uid,pid)}.`); }catch(e){ fail(e); }
+  });
+  document.querySelectorAll('[data-ad-add]').forEach(b=>b.onclick = async ()=>{
+    const [uid, pid] = b.dataset.adAdd.split('|'), sid = document.getElementById('ad-add-'+pid).value, sv = SEVLINGS.find(x=>x.id===sid);
+    if(!sv) return;
+    try{ await adminEditGame(uid, pid, g=>{ if(!g.unlockedSevlings.includes(sid)) g.unlockedSevlings.push(sid); if(!g.sevlingCare[sid]) g.sevlingCare[sid] = { happiness:50, accessories:[] }; });
+      done(`${sv.name} has been added to ${nameOf(uid,pid)}'s Sevlings.`); }catch(e){ fail(e); }
+  });
+  document.querySelectorAll('[data-ad-remove]').forEach(b=>b.onclick = async ()=>{
+    const [uid, pid, sid] = b.dataset.adRemove.split('|'), sv = SEVLINGS.find(x=>x.id===sid);
+    if(!confirm(`Remove ${sv ? sv.name : 'this Sevling'} from ${nameOf(uid,pid)}? Its happiness and accessories will be lost.`)) return;
+    try{ await adminEditGame(uid, pid, g=>{ g.unlockedSevlings = g.unlockedSevlings.filter(x=>x!==sid); delete g.sevlingCare[sid]; }); done(`${sv ? sv.name : 'That Sevling'} has been removed from ${nameOf(uid,pid)}.`); }catch(e){ fail(e); }
+  });
 }
 
 // "My profile": each child personalises their own profile, a picture (their initial or any
@@ -1545,7 +1664,7 @@ function renderAddProfile(){
   `;
   document.getElementById('ap-mode-new').onclick = ()=>{ state.addProfileMode='new'; state.error=''; render(); };
   document.getElementById('ap-mode-import').onclick = ()=>{ state.addProfileMode='import'; state.error=''; render(); };
-  document.getElementById('btn-cancel-add-profile').onclick = ()=>{ state.error=''; state.view='profiles'; render(); };
+  document.getElementById('btn-cancel-add-profile').onclick = ()=>{ state.error=''; state.view = state.parentUnlocked ? 'parent' : 'profiles'; render(); };
   if(mode==='new'){
     document.getElementById('btn-create-profile').onclick = async ()=>{
       const name = document.getElementById('ap-name').value.trim();
@@ -2999,16 +3118,38 @@ function formatMs(ms){
   const m = Math.floor(totalSec/60), s = totalSec%60;
   return `${m}:${s<10?'0':''}${s}`;
 }
+// ---------- daily arcade limits ----------
+// A parent can cap arcade play per day of the week (5 to 30 minutes, "No arcade", or no limit) for
+// each child, in the Parent area. Limits live on the profile's entry in the family profile list
+// (arcadeLimits: [Sun..Sat], null = no limit). Earned arcade time (game.arcadeMs) is still needed;
+// the limit only caps how much of it can be used in one day (game.arcadeDay / game.arcadeUsedMs).
+const ARCADE_LIMIT_CHOICES = [null, 0, 5, 10, 15, 20, 25, 30];
+const DAY_NAMES = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+function todayKey(){ const d = new Date(); return d.getFullYear() + '-' + (d.getMonth()+1) + '-' + d.getDate(); }
+function arcadeLimitTodayMs(){
+  const p = currentProfile(); const lim = p && p.arcadeLimits;
+  if(!Array.isArray(lim)) return null;
+  const v = lim[new Date().getDay()];
+  return (v === null || v === undefined) ? null : v * 60000;
+}
+function arcadeUsedTodayMs(){ return game.arcadeDay === todayKey() ? (game.arcadeUsedMs||0) : 0; }
+function arcadeLeftMs(){
+  const bank = game.arcadeMs || 0, lim = arcadeLimitTodayMs();
+  return lim === null ? bank : Math.max(0, Math.min(bank, lim - arcadeUsedTodayMs()));
+}
+function arcadeLimitReached(){ const lim = arcadeLimitTodayMs(); return lim !== null && (game.arcadeMs||0) > 0 && arcadeUsedTodayMs() >= lim; }
 function startArcadeCountdown(onExpire){
   if(arcadeTickInterval) return;
   let saveCounter = 0;
   arcadeTickInterval = setInterval(async ()=>{
     game.arcadeMs = Math.max(0, (game.arcadeMs||0) - 1000);
+    if(game.arcadeDay !== todayKey()){ game.arcadeDay = todayKey(); game.arcadeUsedMs = 0; }
+    game.arcadeUsedMs = (game.arcadeUsedMs||0) + 1000; // counts towards today's limit, if a parent has set one
     const el = document.getElementById('arcade-timer');
-    if(el) el.textContent = formatMs(game.arcadeMs);
+    if(el) el.textContent = formatMs(arcadeLeftMs());
     saveCounter++;
     if(saveCounter>=10){ saveCounter=0; await saveGame(); }
-    if(game.arcadeMs<=0){
+    if(arcadeLeftMs()<=0){
       clearInterval(arcadeTickInterval); arcadeTickInterval = null;
       await saveGame();
       onExpire();
@@ -3016,7 +3157,7 @@ function startArcadeCountdown(onExpire){
   }, 1000);
 }
 function renderArcade(){
-  const hasTime = (game.arcadeMs||0) > 0;
+  const hasTime = arcadeLeftMs() > 0;
   const won = game.unlockedSevlings.map(id=>SEVLINGS.find(s=>s.id===id)).filter(Boolean);
   const snakeOptions = won.length
     ? `<option value="">Classic snake (no face)</option>` + won.map(s=>`<option value="${s.id}" ${game.selectedSnakeSevling===s.id?'selected':''}>${escapeHtml(s.name)}</option>`).join('')
@@ -3034,10 +3175,12 @@ function renderArcade(){
     ${navRow('arcade')}
     <h2 class="section-title">Arcade</h2>
     <div class="card" style="text-align:center;">
-      <div class="score-big">${formatMs(game.arcadeMs||0)}</div>
-      <p class="muted" style="margin:0;">${hasTime ? 'Arcade time ready to play' : 'No arcade time yet'}</p>
+      <div class="score-big">${formatMs(arcadeLeftMs())}</div>
+      <p class="muted" style="margin:0;">${hasTime ? 'Arcade time ready to play' : arcadeLimitReached() ? 'That\u2019s all the arcade time for today' : 'No arcade time yet'}</p>
+      ${arcadeLimitTodayMs() !== null ? `<p class="muted" style="margin:0.3rem 0 0;font-size:0.85rem;">Today's limit: ${arcadeLimitTodayMs() ? Math.round(arcadeLimitTodayMs()/60000) + ' minutes' : 'no arcade today'}${(game.arcadeMs||0) > arcadeLeftMs() ? ` \u00B7 ${formatMs(game.arcadeMs||0)} saved up for another day` : ''}</p>` : ''}
     </div>
-    ${!hasTime ? `<div class="card"><p class="muted" style="text-align:center;margin:0;">Score 90%+ three times in a row on the same word list to earn 5 minutes of arcade time.</p></div>` : ''}
+    ${arcadeLimitReached() ? `<div class="card"><p class="muted" style="text-align:center;margin:0;">You've played all your arcade time for today. Come back tomorrow! 🌙</p></div>` : ''}
+    ${!hasTime && !arcadeLimitReached() ? `<div class="card"><p class="muted" style="text-align:center;margin:0;">Score 90%+ three times in a row on the same word list to earn 5 minutes of arcade time.</p></div>` : ''}
     <button class="btn-secondary btn-block" id="btn-leaderboard" style="margin-bottom:1rem;">🏆 Family leaderboard</button>
     <div class="card">
       <h3 style="margin-top:0;">Connect 4</h3>
@@ -3288,7 +3431,7 @@ function renderConnect4(){
   const c4 = state.c4;
   const oppId = game.selectedConnect4Sevling;
   const oppSevling = oppId ? SEVLINGS.find(s=>s.id===oppId) : null;
-  const hasTime = (game.arcadeMs||0) > 0;
+  const hasTime = arcadeLeftMs() > 0;
   let statusText;
   if(c4.over) statusText = c4.winner===1 ? 'You win! \uD83C\uDF89' : (c4.winner===2 ? 'The Sevling wins!' : "It's a draw!");
   else statusText = c4.turn===1 ? 'Your turn' : 'Thinking\u2026';
@@ -3307,7 +3450,7 @@ function renderConnect4(){
   app.innerHTML = `
     <button class="btn-ghost" id="btn-back-arcade">\u2190 Back to Arcade</button>
     <h2 class="section-title">Connect 4</h2>
-    <p class="progress" style="text-align:center;">Arcade time left: <span id="arcade-timer">${formatMs(game.arcadeMs||0)}</span></p>
+    <p class="progress" style="text-align:center;">Arcade time left: <span id="arcade-timer">${formatMs(arcadeLeftMs())}</span></p>
     ${c4.wonItemName ? `<div class="card reward-card" style="border-top-color:var(--gold);"><p class="muted" style="text-align:center;margin:0;">\uD83C\uDF81 You won ${escapeHtml(c4.wonItemName)} for ${escapeHtml(oppSevling?oppSevling.name:'your Sevling')}!${awardHappyText(game.selectedConnect4Sevling)}</p></div>` : ''}
     <div class="card">
       <p class="muted" style="text-align:center;margin:0 0 0.6rem 0;">${statusText}</p>
@@ -3320,7 +3463,7 @@ function renderConnect4(){
     </div>
   `;
   document.getElementById('btn-back-arcade').onclick = ()=>{ stopAllArcadeIntervals(); state.view='arcade'; render(); };
-  document.getElementById('btn-c4-restart').onclick = ()=>{ if((game.arcadeMs||0)<=0) return; state.c4 = newConnect4(); render(); };
+  document.getElementById('btn-c4-restart').onclick = ()=>{ if(arcadeLeftMs()<=0) return; state.c4 = newConnect4(); render(); };
   if(!c4.over){
     document.querySelectorAll('.c4-cell').forEach(cell=>{ cell.onclick = ()=>c4PlayerMove(+cell.dataset.col); });
     if(hasTime) startArcadeCountdown(()=>render());
@@ -3462,13 +3605,13 @@ function renderSnakeGame(){
   const s = state.snake;
   const headId = game.selectedSnakeSevling;
   const headSevling = headId ? SEVLINGS.find(x=>x.id===headId) : null;
-  const hasTime = (game.arcadeMs||0) > 0;
+  const hasTime = arcadeLeftMs() > 0;
   const zone = (dir, arrow)=>`<div class="snake-zone snake-zone-${dir}" aria-hidden="true"><span>${arrow}</span></div>`;
   app.innerHTML = `
     <div class="snake-screen">
       <div class="snake-bar">
         <button class="btn-secondary snake-bar-btn" id="btn-back-arcade" aria-label="Back to Arcade">← Arcade</button>
-        <div class="snake-bar-info"><strong>Score <span id="snake-score">${s.score}</span></strong><span>⏱ <span id="arcade-timer">${formatMs(game.arcadeMs||0)}</span>${hasTime ? '' : ' (time up, finish this game)'}</span></div>
+        <div class="snake-bar-info"><strong>Score <span id="snake-score">${s.score}</span></strong><span>⏱ <span id="arcade-timer">${formatMs(arcadeLeftMs())}</span>${hasTime ? '' : ' (time up, finish this game)'}</span></div>
         <button class="btn-secondary snake-bar-btn" id="btn-snake-restart" ${hasTime?'':'disabled'}>New game</button>
       </div>
       <div class="snake-area" id="snake-area">
@@ -3489,7 +3632,7 @@ function renderSnakeGame(){
     </div>
   `;
   const leave = ()=>{ stopAllArcadeIntervals(); state.view='arcade'; render(); };
-  const restart = ()=>{ if((game.arcadeMs||0)<=0) return; stopAllArcadeIntervals(); state.snake = newSnake(); render(); };
+  const restart = ()=>{ if(arcadeLeftMs()<=0) return; stopAllArcadeIntervals(); state.snake = newSnake(); render(); };
   document.getElementById('btn-back-arcade').onclick = leave;
   document.getElementById('btn-snake-restart').onclick = restart;
   const again = document.getElementById('btn-snake-again'); if(again) again.onclick = restart;
@@ -3616,7 +3759,7 @@ function renderMazeGame(){
   const m = state.maze;
   const charId = game.selectedMazeSevling;
   const charSevling = charId ? SEVLINGS.find(x=>x.id===charId) : null;
-  const hasTime = (game.arcadeMs||0) > 0;
+  const hasTime = arcadeLeftMs() > 0;
   const cellPctX = 100/MAZE_COLS, cellPctY = 100/MAZE_ROWS;
   let cellsHtml = '';
   for(let y=0;y<MAZE_ROWS;y++){
@@ -3635,7 +3778,7 @@ function renderMazeGame(){
   app.innerHTML = `
     <button class="btn-ghost" id="btn-back-arcade">\u2190 Back to Arcade</button>
     <h2 class="section-title">Maze Munch</h2>
-    <p class="progress" style="text-align:center;">Dots left: ${m.dotsLeft} &nbsp;\u00B7&nbsp; Arcade time left: <span id="arcade-timer">${formatMs(game.arcadeMs||0)}</span></p>
+    <p class="progress" style="text-align:center;">Dots left: ${m.dotsLeft} &nbsp;\u00B7&nbsp; Arcade time left: <span id="arcade-timer">${formatMs(arcadeLeftMs())}</span></p>
     ${m.wonItemName ? `<div class="card reward-card" style="border-top-color:var(--gold);"><p class="muted" style="text-align:center;margin:0;">\uD83C\uDF81 You won ${escapeHtml(m.wonItemName)} for ${escapeHtml(charSevling?charSevling.name:'your Sevling')}!${awardHappyText(game.selectedMazeSevling)}</p></div>` : ''}
     ${m.over ? `<div class="card" style="text-align:center;"><p class="muted" style="text-align:center;margin:0;">${m.won ? 'You ate every dot! \uD83C\uDF89' : 'Caught! Game over.'}</p>${arcadeNewBestHtml(arcadeRecordRun('maze', m))}</div>` : ''}
     ${(!hasTime) ? `<div class="card"><p class="muted" style="text-align:center;font-size:0.85rem;margin:0;">${m.over ? 'Out of arcade time, score 90%+ three times on a list to earn more!' : 'Your arcade time has run out, but you can finish this game.'}</p></div>` : ''}
@@ -3655,7 +3798,7 @@ function renderMazeGame(){
     </div>
   `;
   document.getElementById('btn-back-arcade').onclick = ()=>{ stopAllArcadeIntervals(); state.view='arcade'; render(); };
-  document.getElementById('btn-maze-restart').onclick = ()=>{ if((game.arcadeMs||0)<=0) return; stopAllArcadeIntervals(); state.maze = newMaze(); render(); };
+  document.getElementById('btn-maze-restart').onclick = ()=>{ if(arcadeLeftMs()<=0) return; stopAllArcadeIntervals(); state.maze = newMaze(); render(); };
   document.getElementById('maze-up').onclick = ()=>mazeSetDir(state.maze,0,-1);
   document.getElementById('maze-down').onclick = ()=>mazeSetDir(state.maze,0,1);
   document.getElementById('maze-left').onclick = ()=>mazeSetDir(state.maze,-1,0);
@@ -4245,11 +4388,11 @@ function renderBrickBreaker(){
   const bb = state.brick;
   const charId = game.selectedBrickSevling;
   const charSevling = charId ? SEVLINGS.find(x=>x.id===charId) : null;
-  const hasTime = (game.arcadeMs||0) > 0;
+  const hasTime = arcadeLeftMs() > 0;
   app.innerHTML = `
     <button class="btn-ghost" id="btn-back-arcade">\u2190 Back to Arcade</button>
     <h2 class="section-title">Brick Breaker</h2>
-    <p class="progress" style="text-align:center;">Level <span id="bb-level">${bb.level}</span> &nbsp;\u00B7&nbsp; Score <span id="bb-score">${bb.score}</span> &nbsp;\u00B7&nbsp; <span id="bb-lives">${'\u2764\uFE0F'.repeat(Math.max(0,bb.lives))}</span> &nbsp;\u00B7&nbsp; Arcade time left: <span id="arcade-timer">${formatMs(game.arcadeMs||0)}</span></p>
+    <p class="progress" style="text-align:center;">Level <span id="bb-level">${bb.level}</span> &nbsp;\u00B7&nbsp; Score <span id="bb-score">${bb.score}</span> &nbsp;\u00B7&nbsp; <span id="bb-lives">${'\u2764\uFE0F'.repeat(Math.max(0,bb.lives))}</span> &nbsp;\u00B7&nbsp; Arcade time left: <span id="arcade-timer">${formatMs(arcadeLeftMs())}</span></p>
     ${bb.wonItemName ? `<div class="card reward-card" style="border-top-color:var(--gold);"><p class="muted" style="text-align:center;margin:0;">\uD83C\uDF81 You won ${escapeHtml(bb.wonItemName)} for ${escapeHtml(charSevling?charSevling.name:'your Sevling')}!${awardHappyText(game.selectedBrickSevling)}</p></div>` : ''}
     ${bb.over ? `<div class="card" style="text-align:center;"><p class="muted" style="text-align:center;margin:0;">Game over! You cleared ${bb.wallsCleared||0} wall${(bb.wallsCleared||0)===1?'':'s'}, broke ${bb.bricksBroken} brick${bb.bricksBroken===1?'':'s'} and scored ${bb.score}.</p>${arcadeNewBestHtml(arcadeRecordRun('brick', bb))}</div>` : ''}
     ${(!hasTime) ? `<div class="card"><p class="muted" style="text-align:center;font-size:0.85rem;margin:0;">${bb.over ? 'Out of arcade time, score 90%+ three times on a list to earn more!' : 'Your arcade time has run out, but you can finish this game.'}</p></div>` : ''}
@@ -4265,7 +4408,7 @@ function renderBrickBreaker(){
     </div>
   `;
   document.getElementById('btn-back-arcade').onclick = ()=>{ stopAllArcadeIntervals(); state.view='arcade'; render(); };
-  document.getElementById('btn-bb-restart').onclick = ()=>{ if((game.arcadeMs||0)<=0) return; stopAllArcadeIntervals(); state.brick = newBrickBreaker(); render(); };
+  document.getElementById('btn-bb-restart').onclick = ()=>{ if(arcadeLeftMs()<=0) return; stopAllArcadeIntervals(); state.brick = newBrickBreaker(); render(); };
   const canvas = adoptPersistentCanvas('bb-canvas');
   const toLogicalX = (e)=>{ const r = canvas.getBoundingClientRect(); return (e.clientX - r.left) / r.width * BB_W; };
   canvas.onpointerdown = (e)=>{ e.preventDefault(); try{ canvas.setPointerCapture(e.pointerId); }catch(_){} if(state.brick) state.brick.pointerX = toLogicalX(e); bbLaunch(); };
@@ -4763,7 +4906,7 @@ function renderRacerSetup(){
   const valid = new Set(lists.map(l=>l.id));
   game.racerListIds = (game.racerListIds||[]).filter(id=>valid.has(id));
   const selected = new Set(game.racerListIds);
-  const hasTime = (game.arcadeMs||0) > 0;
+  const hasTime = arcadeLeftMs() > 0;
   const hasSpanish = lists.some(l=>(l.lang||'es')==='es');
   const listRows = lists.map(l=>`
     <label class="list-chip racer-list-row${selected.has(l.id)?' selected':''}" for="rl-${l.id}">
@@ -4812,7 +4955,7 @@ function renderRacerSetup(){
   });
   const startBtn = document.getElementById('btn-racer-start');
   startBtn.onclick = async ()=>{
-    if((game.arcadeMs||0)<=0 || !(game.racerListIds||[]).length) return;
+    if(arcadeLeftMs()<=0 || !(game.racerListIds||[]).length) return;
     unlockSpeech(); // must run synchronously inside the tap, before any await, so questions can speak
     getGameAudio(); // same for game sounds
     const esSel = document.getElementById('racer-es-mode');
@@ -4844,14 +4987,14 @@ function renderRacer(){
   if(!r){ state.view = 'arcade-racer-setup'; render(); return; }
   const charId = game.selectedRacerSevling;
   const charSevling = charId ? SEVLINGS.find(x=>x.id===charId) : null;
-  const hasTime = (game.arcadeMs||0) > 0;
+  const hasTime = arcadeLeftMs() > 0;
   const finished = r.phase==='finished';
   const player = r.cars[0];
   const placeLine = finished ? ({1:'You won the race! \uD83C\uDFC6', 2:'You came 2nd! \uD83E\uDD48', 3:'You came 3rd, well raced! \uD83E\uDD49'})[r.place] : '';
   app.innerHTML = `
     <button class="btn-ghost" id="btn-back-arcade">\u2190 Back to Arcade</button>
     <h2 class="section-title">Overhead Racer</h2>
-    <p class="progress" style="text-align:center;">Lap <span id="racer-lap">${Math.min(RACER_LAPS, Math.max(1, player.laps+1))}/${RACER_LAPS}</span> &nbsp;\u00B7&nbsp; <span id="racer-pos">${ordinal(racerPositions(r).indexOf(player)+1)}</span> &nbsp;\u00B7&nbsp; Arcade time left: <span id="arcade-timer">${formatMs(game.arcadeMs||0)}</span>${r.prompt ? ' (paused)' : ''}</p>
+    <p class="progress" style="text-align:center;">Lap <span id="racer-lap">${Math.min(RACER_LAPS, Math.max(1, player.laps+1))}/${RACER_LAPS}</span> &nbsp;\u00B7&nbsp; <span id="racer-pos">${ordinal(racerPositions(r).indexOf(player)+1)}</span> &nbsp;\u00B7&nbsp; Arcade time left: <span id="arcade-timer">${formatMs(arcadeLeftMs())}</span>${r.prompt ? ' (paused)' : ''}</p>
     ${r.wonItemName ? `<div class="card reward-card" style="border-top-color:var(--gold);"><p class="muted" style="text-align:center;margin:0;">\uD83C\uDF81 You won ${escapeHtml(r.wonItemName)} for ${escapeHtml(charSevling?charSevling.name:'your Sevling')}!${awardHappyText(game.selectedRacerSevling)}</p></div>` : ''}
     ${finished ? `<div class="card" style="text-align:center;"><div class="reward-name">${placeLine}</div>${arcadeNewBestHtml(arcadeRecordRun('racer', r))}<p class="muted" style="margin:0.3rem 0 0;">Race time ${formatRaceTime(r.finishTime||0)} \u00B7 Spelling turbos: ${r.boostsEarned} of ${r.questions}</p></div>` : ''}
     ${(!hasTime) ? `<div class="card"><p class="muted" style="text-align:center;font-size:0.85rem;margin:0;">${finished ? 'Out of arcade time, score 90%+ three times on a list to earn more!' : 'Your arcade time has run out, but you can finish this race.'}</p></div>` : ''}
@@ -4876,7 +5019,7 @@ function renderRacer(){
   document.getElementById('btn-back-arcade').onclick = ()=>{ leave(); state.view='arcade'; render(); };
   document.getElementById('btn-racer-lists').onclick = ()=>{ leave(); state.view='arcade-racer-setup'; render(); };
   document.getElementById('btn-racer-again').onclick = ()=>{
-    if((game.arcadeMs||0)<=0) return;
+    if(arcadeLeftMs()<=0) return;
     unlockSpeech();
     leave();
     state.racer = newRacer(r.pool, r.difficulty); render();
@@ -5514,7 +5657,7 @@ function renderShooterSetup(){
   const shown = state.shooterShowAll ? english : english.slice(0, SP_RECENT_LISTS);
   // Keep the chosen list visible even if it's an older one
   if(game.shooterListId && !shown.some(l=>l.id===game.shooterListId)){ const chosen = english.find(l=>l.id===game.shooterListId); if(chosen) shown.push(chosen); }
-  const hasTime = (game.arcadeMs||0) > 0;
+  const hasTime = arcadeLeftMs() > 0;
   const rows = shown.map((l,i)=>`
     <label class="list-chip racer-list-row${game.shooterListId===l.id?' selected':''}" for="spl-${l.id}">
       <span style="display:flex;align-items:center;gap:0.7rem;">
@@ -5542,7 +5685,7 @@ function renderShooterSetup(){
   document.querySelectorAll('.sp-list-radio').forEach(rb=>{ rb.onchange = ()=>{ game.shooterListId = rb.dataset.id; render(); }; });
   const startBtn = document.getElementById('btn-sp-start');
   startBtn.onclick = async ()=>{
-    if((game.arcadeMs||0)<=0 || !game.shooterListId) return;
+    if(arcadeLeftMs()<=0 || !game.shooterListId) return;
     unlockSpeech(); // must run synchronously inside the tap, before any await, so questions can speak
     getGameAudio();
     startBtn.disabled = true; startBtn.textContent = 'Loading words…';
@@ -5560,11 +5703,11 @@ function renderShooter(){
   if(!s){ state.view = 'arcade-shooter-setup'; render(); return; }
   const charId = game.selectedShooterSevling;
   const charSevling = charId ? SEVLINGS.find(x=>x.id===charId) : null;
-  const hasTime = (game.arcadeMs||0) > 0;
+  const hasTime = arcadeLeftMs() > 0;
   app.innerHTML = `
     <button class="btn-ghost" id="btn-back-arcade">← Back to Arcade</button>
     <h2 class="section-title">Space Blaster</h2>
-    <p class="progress" style="text-align:center;">Wave <span id="sp-wave">${s.wave}</span> &nbsp;·&nbsp; Score <span id="sp-score">${s.score}</span> &nbsp;·&nbsp; <span id="sp-lives">${'❤️'.repeat(Math.max(0,s.lives))}</span> &nbsp;·&nbsp; 🚀 <span id="sp-rockets">${s.rockets}</span> &nbsp;·&nbsp; Arcade time left: <span id="arcade-timer">${formatMs(game.arcadeMs||0)}</span>${s.prompt ? ' (paused)' : ''}</p>
+    <p class="progress" style="text-align:center;">Wave <span id="sp-wave">${s.wave}</span> &nbsp;·&nbsp; Score <span id="sp-score">${s.score}</span> &nbsp;·&nbsp; <span id="sp-lives">${'❤️'.repeat(Math.max(0,s.lives))}</span> &nbsp;·&nbsp; 🚀 <span id="sp-rockets">${s.rockets}</span> &nbsp;·&nbsp; Arcade time left: <span id="arcade-timer">${formatMs(arcadeLeftMs())}</span>${s.prompt ? ' (paused)' : ''}</p>
     ${s.wonItemName ? `<div class="card reward-card" style="border-top-color:var(--gold);"><p class="muted" style="text-align:center;margin:0;">🎁 You won ${escapeHtml(s.wonItemName)} for ${escapeHtml(charSevling?charSevling.name:'your Sevling')}!${awardHappyText(game.selectedShooterSevling)}</p></div>` : ''}
     ${s.over ? `<div class="card" style="text-align:center;"><div class="reward-name">Game over!</div>${arcadeNewBestHtml(arcadeRecordRun('shooter', s))}<p class="muted" style="margin:0.3rem 0 0;">You cleared ${s.wavesCleared||0} wave${(s.wavesCleared||0)===1?'':'s'} and blasted ${s.kills} alien${s.kills===1?'':'s'}. Score ${s.score}. Spellings right: ${s.correct} of ${s.questions}.</p></div>` : ''}
     ${(!hasTime) ? `<div class="card"><p class="muted" style="text-align:center;font-size:0.85rem;margin:0;">${s.over ? 'Out of arcade time, score 90%+ three times on a list to earn more!' : 'Your arcade time has run out, but you can finish this game.'}</p></div>` : ''}
@@ -5587,7 +5730,7 @@ function renderShooter(){
   document.getElementById('btn-back-arcade').onclick = ()=>{ leave(); state.view='arcade'; render(); };
   document.getElementById('btn-sp-list').onclick = ()=>{ leave(); state.view='arcade-shooter-setup'; render(); };
   document.getElementById('btn-sp-again').onclick = ()=>{
-    if((game.arcadeMs||0)<=0) return;
+    if(arcadeLeftMs()<=0) return;
     unlockSpeech(); getGameAudio();
     leave();
     state.shooter = newShooter(s.pool); render();
@@ -5783,6 +5926,12 @@ function renderSettings(){
     </div>
 
     <div class="card">
+      <h3 style="margin-top:0;">🛡️ Admin</h3>
+      <p class="muted">For the app's master admin only. Needs the admin account's email and password.</p>
+      <button class="btn-secondary" id="btn-open-admin">Open admin</button>
+    </div>
+
+    <div class="card">
       <h3 style="margin-top:0;">App updates</h3>
       <p class="muted">This device is running version <strong>${APP_VERSION}</strong>. The app checks for a newer version each time it opens, use this if it still looks out of date.</p>
       ${state.updateMessage ? `<p class="status-line">${escapeHtml(state.updateMessage)}</p>` : ''}
@@ -5805,6 +5954,7 @@ function renderSettings(){
     render();
   };
   document.getElementById('btn-force-reload').onclick = ()=>{ state.updateMessage = ''; reloadToLatest(); };
+  document.getElementById('btn-open-admin').onclick = ()=>{ state.error = ''; state.adminMsg = ''; state.view = 'admin'; render(); };
   const backBtn = document.getElementById('btn-settings-back');
   if(backBtn) backBtn.onclick = ()=>{ state.view = state.currentProfileId ? 'home' : 'profiles'; render(); };
   document.getElementById('btn-save-settings').onclick = async ()=>{
